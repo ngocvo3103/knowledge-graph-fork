@@ -107,4 +107,46 @@ describe('Integration: full pipeline', () => {
     const neighbors = kg.neighbors('orphan.md', 1);
     expect(neighbors).toHaveLength(0);
   });
+
+  it('superseded fixture node is indexed with status=superseded', () => {
+    const node = store.getNode('Concepts/Old Widget Theory.md');
+    expect(node).toBeDefined();
+    expect(node!.status).toBe('superseded');
+  });
+
+  it('fulltext search excludes superseded node by default', () => {
+    const results = search.fulltext('widget theory', 20);
+    const ids = results.map(r => r.nodeId);
+    expect(ids).not.toContain('Concepts/Old Widget Theory.md');
+  });
+
+  it('fulltext search includes superseded node when includeTerminal=true', () => {
+    const results = search.fulltext('widget theory', 20, true);
+    const ids = results.map(r => r.nodeId);
+    expect(ids).toContain('Concepts/Old Widget Theory.md');
+  });
+
+  it('retracted source_status node is excluded from fulltext search by default', () => {
+    const results = search.fulltext('resilient components', 20);
+    const ids = results.map(r => r.nodeId);
+    expect(ids).not.toContain('1-raw/retracted-source.md');
+  });
+
+  it('verifyCitation returns true for literal text in note body', () => {
+    // The fixture body contains "[[Widget Theory]]" (wikilink syntax) — verify
+    // the claim as it literally appears in the stored markdown content.
+    const found = store.verifyCitation(
+      'Lead engineer on the [[Widget Theory]] project',
+      'People/Alice Smith.md',
+    );
+    expect(found).toBe(true);
+  });
+
+  it('verifyCitation returns false for text not in note', () => {
+    const found = store.verifyCitation(
+      'invented quantum mechanics',
+      'People/Alice Smith.md',
+    );
+    expect(found).toBe(false);
+  });
 });

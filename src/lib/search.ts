@@ -8,12 +8,12 @@ export class Search {
     private embedder: Embedder,
   ) {}
 
-  async semantic(query: string, limit = 20): Promise<SearchResult[]> {
+  async semantic(query: string, limit = 20, includeTerminal = false): Promise<SearchResult[]> {
     const queryEmbedding = await this.embedder.embed(query);
-    return this.store.searchVector(queryEmbedding, limit);
+    return this.store.searchVector(queryEmbedding, limit, includeTerminal);
   }
 
-  fulltext(query: string, limit = 20): SearchResult[] {
-    return this.store.searchFullText(query).slice(0, limit);
+  fulltext(query: string, limit = 20, includeTerminal = false): SearchResult[] {
+    return this.store.searchFullText(query, includeTerminal).slice(0, limit);
   }
 }

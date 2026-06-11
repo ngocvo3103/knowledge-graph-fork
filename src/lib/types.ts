@@ -5,6 +5,12 @@ export interface ParsedNode {
   frontmatter: Record<string, unknown>;
 }
 
+/** Terminal or near-terminal lifecycle states for content notes. */
+export type NoteStatus = 'draft' | 'stable' | 'stale' | 'superseded' | 'retracted' | string;
+
+/** Terminal states excluded from search by default. */
+export const TERMINAL_STATUSES: ReadonlySet<string> = new Set(['superseded', 'retracted']);
+
 export interface ParsedEdge {
   sourceId: string;
   targetId: string;     // resolved path
@@ -31,6 +37,10 @@ export interface SearchResult {
   title: string;
   score: number;
   excerpt: string;
+  /** Present when the node has a non-empty status field. */
+  status?: string;
+  /** Present when the node has a superseded_by field set. */
+  supersededBy?: string;
 }
 
 export interface PathResult {

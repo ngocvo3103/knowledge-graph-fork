@@ -8,7 +8,12 @@ import {
 } from './wiki-links.js';
 import type { ParsedNode, ParsedEdge } from './types.js';
 
-const EXCLUDED_DIRS = new Set(['.obsidian', '_FileOrganizer2000', 'attachments']);
+// FORK PATCH (vault): keep meta/config out of the knowledge graph so kg_search returns only
+// knowledge. `.claude/` is already skipped by the dotfile rule below; these are the rest.
+const EXCLUDED_DIRS = new Set(['.obsidian', '_FileOrganizer2000', 'attachments', '_merged', '0-eval', 'Clippings', '0-inbox', '_bases', '_meta']);
+const EXCLUDED_FILES = new Set([
+  'CLAUDE.md', '_layer.md', 'README.md', '_review-board.md', 'index.md', 'log.md',
+]);
 
 export interface ParseResult {
   nodes: ParsedNode[];
@@ -104,6 +109,7 @@ async function collectMarkdownFiles(
     if (entry.isDirectory()) {
       results.push(...await collectMarkdownFiles(vaultPath, relPath));
     } else if (entry.name.endsWith('.md')) {
+      if (EXCLUDED_FILES.has(entry.name)) continue;
       results.push(relPath);
     }
   }

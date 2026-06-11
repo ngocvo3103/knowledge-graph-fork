@@ -4,6 +4,7 @@ import { resolveConfig } from '../lib/config.js';
 import { Store } from '../lib/store.js';
 import { Embedder } from '../lib/embedder.js';
 import { IndexPipeline } from '../lib/index-pipeline.js';
+import { ReconcilePipeline } from '../lib/reconcile-pipeline.js';
 import { KnowledgeGraph } from '../lib/graph.js';
 import { Search } from '../lib/search.js';
 import { resolveNodeName } from '../lib/resolve.js';
@@ -70,6 +71,23 @@ program
   });
 
 program
+  .command('reconcile')
+  .description('Content-hash reconcile: detect renames, re-index changed files, prune orphan stubs')
+  .option('--resolution <number>', 'Louvain resolution parameter', '1.0')
+  .action(async (opts) => {
+    const config = getConfig();
+    mkdirSync(config.dataDir, { recursive: true });
+    const store = new Store(config.dbPath);
+    const embedder = new Embedder();
+    await embedder.init();
+    const pipeline = new ReconcilePipeline(store, embedder);
+    const stats = await pipeline.reconcile(config.vaultPath, parseFloat(opts.resolution));
+    output(stats);
+    await embedder.dispose();
+    store.close();
+  });
+
+program
   .command('node <name>')
   .description('Get a node with its content and connections')
   .option('--full', 'Return full content and edge context (default is brief)')
@@ -97,6 +115,8 @@ program
       const incoming = store.getEdgeSummariesTo(nodeId);
       output({
         id: node.id, title: node.title, frontmatter: node.frontmatter,
+        status: node.status || undefined,
+        supersededBy: node.supersededBy || undefined,
         outgoingCount: store.countEdgesFrom(nodeId),
         incomingCount: store.countEdgesTo(nodeId),
         outgoing, incoming,
@@ -123,19 +143,31 @@ program
   .description('Search the knowledge graph')
   .option('--fulltext', 'Use full-text search instead of semantic')
   .option('--limit <n>', 'Max results', '20')
+  .option('--include-terminal', 'Include superseded/retracted nodes in results')
   .action(async (query, opts) => {
     const store = getStore();
+    const includeTerminal = !!opts.includeTerminal;
     if (opts.fulltext) {
-      const results = store.searchFullText(query).slice(0, parseInt(opts.limit));
+      const results = store.searchFullText(query, includeTerminal).slice(0, parseInt(opts.limit));
       output(results);
     } else {
       const embedder = new Embedder();
       await embedder.init();
       const search = new Search(store, embedder);
-      const results = await search.semantic(query, parseInt(opts.limit));
+      const results = await search.semantic(query, parseInt(opts.limit), includeTerminal);
       output(results);
       await embedder.dispose();
     }
+    store.close();
+  });
+
+program
+  .command('verify-citation <claim> <note-path>')
+  .description('Check whether claim text is literally present in the cited note body')
+  .action((claim, notePath) => {
+    const store = getStore();
+    const found = store.verifyCitation(claim, notePath);
+    output({ claim, notePath, found });
     store.close();
   });
 

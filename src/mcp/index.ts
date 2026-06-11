@@ -5,6 +5,7 @@ import { resolveConfig } from '../lib/config.js';
 import { Store } from '../lib/store.js';
 import { Embedder } from '../lib/embedder.js';
 import { IndexPipeline } from '../lib/index-pipeline.js';
+import { ReconcilePipeline } from '../lib/reconcile-pipeline.js';
 import { KnowledgeGraph } from '../lib/graph.js';
 import { Search } from '../lib/search.js';
 import { resolveNodeName } from '../lib/resolve.js';
@@ -19,6 +20,25 @@ const embedder = new Embedder();
 const search = new Search(store, embedder);
 const writer = new VaultWriter(config.vaultPath, store);
 let embedderReady = false;
+
+// ---------------------------------------------------------------------------
+// Read-time reconcile gate — ensures the index is correct before answering
+// kg_search and kg_node. Runs at most once per process start, lazily.
+// ---------------------------------------------------------------------------
+let reconcileDone = false;
+async function ensureReconciled(): Promise<void> {
+  if (reconcileDone) return;
+  reconcileDone = true; // set eagerly so concurrent calls don't double-run
+  try {
+    if (!embedderReady) { await embedder.init(); embedderReady = true; }
+    const pipeline = new ReconcilePipeline(store, embedder);
+    await pipeline.reconcile(config.vaultPath);
+  } catch (err) {
+    // Reconcile failure must NOT block reads — log and continue.
+    console.error('[kg] reconcile at read-time failed (index may be stale):', err);
+    reconcileDone = false; // allow retry next call
+  }
+}
 
 const server = new McpServer({
   name: 'knowledge-graph',
@@ -43,6 +63,20 @@ server.tool(
     if (!embedderReady) { await embedder.init(); embedderReady = true; }
     const pipeline = new IndexPipeline(store, embedder);
     const stats = await pipeline.index(config.vaultPath, resolution ?? 1.0);
+    reconcileDone = true; // index just ran — no need to reconcile on next read
+    return { content: [{ type: 'text', text: JSON.stringify(stats, null, 2) }] };
+  }
+);
+
+server.tool(
+  'kg_reconcile',
+  'Content-hash reconcile: detect renames, re-index changed files, prune orphan stubs. Called automatically before kg_search/kg_node.',
+  { resolution: z.number().optional().describe('Louvain resolution parameter (default 1.0)') },
+  async ({ resolution }) => {
+    if (!embedderReady) { await embedder.init(); embedderReady = true; }
+    const pipeline = new ReconcilePipeline(store, embedder);
+    const stats = await pipeline.reconcile(config.vaultPath, resolution ?? 1.0);
+    reconcileDone = true;
     return { content: [{ type: 'text', text: JSON.stringify(stats, null, 2) }] };
   }
 );
@@ -56,6 +90,7 @@ server.tool(
     maxContentLength: z.number().optional().describe('Truncate content to N chars in full mode (default 2000)'),
   },
   async ({ name, brief, maxContentLength }) => {
+    await ensureReconciled();
     const nodeId = requireMatch(name);
     const node = store.getNode(nodeId);
     if (!node) throw new Error(`Node "${name}" not found`);
@@ -65,9 +100,11 @@ server.tool(
       const outgoing = store.getEdgeSummariesFrom(nodeId);
       const incoming = store.getEdgeSummariesTo(nodeId);
       const result = {
-        id: node.id,
-        title: node.title,
-        frontmatter: node.frontmatter,
+        id:            node.id,
+        title:         node.title,
+        frontmatter:   node.frontmatter,
+        status:        node.status || undefined,
+        supersededBy:  node.supersededBy || undefined,
         outgoingCount: store.countEdgesFrom(nodeId),
         incomingCount: store.countEdgesTo(nodeId),
         outgoing,
@@ -88,7 +125,7 @@ server.tool(
       ...e,
       context: e.context.length > 200 ? e.context.slice(0, 200) + '...' : e.context,
     }));
-    return { content: [{ type: 'text', text: JSON.stringify({ ...node, content: truncatedContent, outgoing, incoming }, null, 2) }] };
+    return { content: [{ type: 'text', text: JSON.stringify({ ...node, status: node.status || undefined, supersededBy: node.supersededBy || undefined, content: truncatedContent, outgoing, incoming }, null, 2) }] };
   }
 );
 
@@ -109,21 +146,38 @@ server.tool(
 
 server.tool(
   'kg_search',
-  'Semantic or full-text search over the graph',
+  'Semantic or full-text search over the graph. By default excludes superseded/retracted nodes.',
   {
     query: z.string().describe('Search query'),
     fulltext: z.boolean().optional().describe('Use full-text search instead of semantic'),
     limit: z.number().optional().describe('Max results (default 20)'),
+    includeTerminal: z.boolean().optional().describe('Include superseded/retracted nodes in results (default false)'),
   },
-  async ({ query, fulltext, limit }) => {
+  async ({ query, fulltext, limit, includeTerminal }) => {
+    await ensureReconciled();
+    const terminal = includeTerminal ?? false;
     let results;
     if (fulltext) {
-      results = store.searchFullText(query).slice(0, limit ?? 20);
+      results = store.searchFullText(query, terminal).slice(0, limit ?? 20);
     } else {
       if (!embedderReady) { await embedder.init(); embedderReady = true; }
-      results = await search.semantic(query, limit ?? 20);
+      results = await search.semantic(query, limit ?? 20, terminal);
     }
     return { content: [{ type: 'text', text: JSON.stringify(results, null, 2) }] };
+  }
+);
+
+server.tool(
+  'kg_verify_citation',
+  'Check whether a claim text is literally present in the cited note body (under light normalization: lowercase + collapse whitespace). Used by the recall grounding gate.',
+  {
+    claimText: z.string().describe('The claim text to search for'),
+    notePath:  z.string().describe('Vault-relative path to the cited note (e.g. "2-claims/foo.md")'),
+  },
+  async ({ claimText, notePath }) => {
+    const found = store.verifyCitation(claimText, notePath);
+    const result = { claimText, notePath, found };
+    return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
   }
 );
 
@@ -239,7 +293,7 @@ server.tool(
     title: z.string().describe('Node title (becomes the filename)'),
     directory: z.string().optional().describe('Directory within vault (e.g., "Concepts", "People", "Ideas"). Omit for vault root.'),
     content: z.string().describe('Markdown content for the node body'),
-    frontmatter: z.record(z.unknown()).optional().describe('YAML frontmatter fields (type, tags, status, related, etc.)'),
+    frontmatter: z.record(z.string(), z.unknown()).optional().describe('YAML frontmatter fields (type, tags, status, related, etc.)'),
   },
   async ({ title, directory, content, frontmatter }) => {
     const relPath = writer.createNode({
